@@ -2,7 +2,7 @@
 
 _pkgname=wlroots
 pkgname="${_pkgname}-git"
-pkgver=0.20.0.rc4.r213.g3a4773d
+pkgver=0.20.0.rc4.r216.g56be636
 pkgrel=1
 license=('MIT')
 pkgdesc='Modular Wayland compositor library'
