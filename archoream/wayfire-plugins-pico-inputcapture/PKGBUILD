@@ -1,0 +1,28 @@
+# Maintainer: Hoream <hoream@qq.com>
+
+pkgname=wayfire-plugins-pico-inputcapture
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Wayfire pointer barriers and input capture bridge for the wlr desktop portal'
+arch=(x86_64)
+url='https://github.com/xiaohuirong/lilac'
+license=(MIT)
+depends=(glibc gcc-libs wayfire-git wayland)
+makedepends=(meson pkgconf)
+source=(pico-inputcapture.cpp pico-input-capture-v1.xml meson.build LICENSE)
+sha512sums=(
+  'cb6495c5bdc8e5f28a7c54ba50bea73e45dd9bbf458f2abe1cc99c78d064dd486d87f83a0338d21a92ac8bb6a7922915ed689b1a7b4f22bf03a8f9d21a9eafcb'
+  'd29f95f3a54c26ee9000534a4c2f61f3e39b3de5aa0d79e734906c5db775f6d6c875d3f2e7dbf2a63ad9f77fb9db56328348e6feb55082830b7c54bd6038393a'
+  'e0fec0dba384e632734f30a147ca2d3304fd24b5eb148083807ec65e0b8bc5ead80004b873fd37b6feff6665377f20c1ed1f7e7254e5b3a826283577be5ba7fc'
+  '078e4ce9cb110cd94751a2ac52a068b9990c371a93e5a8fd2a8f761761e96f3ec406d5697771928678cdab101687290265376ee889c04acdf942f28348595d40'
+)
+
+build() {
+  arch-meson "$srcdir" build
+  meson compile -C build
+}
+
+package() {
+  meson install -C build --destdir "$pkgdir"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

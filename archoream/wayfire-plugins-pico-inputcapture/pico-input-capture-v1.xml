@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="pico_input_capture_v1">
+  <interface name="pico_input_capture_v1" version="1">
+    <description summary="Private Wayfire to wlr portal input capture bridge">
+      A bound object controls one input capture session. Only the installed wlr
+      portal backend can bind this interface. Destroying it releases capture.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="add_barrier">
+      <arg name="id" type="uint"/>
+      <arg name="x1" type="int"/>
+      <arg name="y1" type="int"/>
+      <arg name="x2" type="int"/>
+      <arg name="y2" type="int"/>
+    </request>
+    <request name="arm"/>
+    <request name="release">
+      <arg name="has_position" type="uint"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+    </request>
+    <event name="activated">
+      <arg name="barrier_id" type="uint"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+    </event>
+    <event name="deactivated">
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+    </event>
+    <event name="motion">
+      <arg name="dx" type="fixed"/>
+      <arg name="dy" type="fixed"/>
+    </event>
+    <event name="button">
+      <arg name="button" type="uint"/>
+      <arg name="pressed" type="uint"/>
+    </event>
+    <event name="scroll">
+      <arg name="axis" type="uint"/>
+      <arg name="delta" type="fixed"/>
+      <arg name="discrete" type="int"/>
+    </event>
+    <event name="key">
+      <arg name="key" type="uint"/>
+      <arg name="pressed" type="uint"/>
+    </event>
+  </interface>
+</protocol>
