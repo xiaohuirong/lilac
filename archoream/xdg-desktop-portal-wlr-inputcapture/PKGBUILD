@@ -4,7 +4,7 @@
 _pkgname=xdg-desktop-portal-wlr
 pkgname=xdg-desktop-portal-wlr-inputcapture
 pkgver=0.8.4
-pkgrel=2
+pkgrel=3
 pkgdesc='xdg-desktop-portal backend for wlroots with experimental InputCapture support'
 arch=(x86_64)
 url='https://github.com/emersion/xdg-desktop-portal-wlr'
