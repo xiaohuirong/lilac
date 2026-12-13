@@ -1,0 +1,528 @@
+diff --git a/include/screencast_common.h b/include/screencast_common.h
+index 08919e2..8d87621 100644
+--- a/include/screencast_common.h
++++ b/include/screencast_common.h
+@@ -25,6 +25,9 @@ enum source_types {
+   WINDOW = 2,
+ };
+ 
++// Portal source flag. Virtual outputs use the monitor capture path internally.
++#define VIRTUAL 4u
++
+ enum persist_modes {
+   PERSIST_NONE = 0,
+   PERSIST_TRANSIENT = 1,
+@@ -150,6 +153,7 @@ struct xdpw_screencast_target {
+ struct xdpw_screencast_restore_data {
+ 	uint32_t version;
+ 	const char *output_name;
++	int virtual_output;
+ };
+ 
+ struct xdpw_format_modifier_pair {
+diff --git a/include/wayfire_virtual.h b/include/wayfire_virtual.h
+new file mode 100644
+index 0000000..8c51347
+--- /dev/null
++++ b/include/wayfire_virtual.h
+@@ -0,0 +1,11 @@
++#ifndef WAYFIRE_VIRTUAL_H
++#define WAYFIRE_VIRTUAL_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++bool xdpw_wayfire_virtual_available(void);
++bool xdpw_wayfire_virtual_create(int32_t *id, char **name);
++void xdpw_wayfire_virtual_destroy(int32_t id);
++
++#endif
+diff --git a/include/wlr_screencast.h b/include/wlr_screencast.h
+index 4ec56dc..5e06e9f 100644
+--- a/include/wlr_screencast.h
++++ b/include/wlr_screencast.h
+@@ -20,6 +20,7 @@ void xdpw_wlr_screencopy_finish(struct xdpw_screencast_context *ctx);
+ 
+ struct xdpw_wlr_output *xdpw_wlr_output_find_by_name(struct wl_list *output_list, const char *name);
+ 
++bool xdpw_wlr_confirm_virtual(struct xdpw_screencast_context *ctx, struct xdpw_wlr_output *output);
+ bool xdpw_wlr_target_chooser(struct xdpw_screencast_context *ctx, struct xdpw_screencast_target *target, uint32_t type_mask);
+ bool xdpw_wlr_target_from_data(struct xdpw_screencast_context *ctx, struct xdpw_screencast_target *target,
+ 		struct xdpw_screencast_restore_data *data);
+diff --git a/include/xdpw.h b/include/xdpw.h
+index 5f58e57..24d58cc 100644
+--- a/include/xdpw.h
++++ b/include/xdpw.h
+@@ -44,6 +44,8 @@ struct xdpw_session {
+ 	sd_bus_slot *slot;
+ 	char *session_handle;
+ 	bool closed;
++	bool owns_virtual_output;
++	int32_t virtual_output_id;
+ 	struct xdpw_screencast_session_data screencast_data;
+ 	struct xdpw_input_capture_session_data input_capture_data;
+ };
+diff --git a/meson.build b/meson.build
+index e675b16..6dd2390 100644
+--- a/meson.build
++++ b/meson.build
+@@ -31,6 +31,7 @@ wayland_protos = dependency('wayland-protocols', version: '>=1.24')
+ iniparser = dependency('inih')
+ gbm = dependency('gbm')
+ drm = dependency('libdrm')
++jsonc = dependency('json-c')
+ eis = dependency('libeis-1.0', required: false)
+ xkbcommon = dependency('xkbcommon', required: false)
+ 
+@@ -60,6 +61,7 @@ xdpw_files = files(
+ 	'src/core/timespec_util.c',
+ 	'src/screenshot/screenshot.c',
+ 	'src/screencast/screencast.c',
++	'src/screencast/wayfire_virtual.c',
+ 	'src/screencast/chooser.c',
+ 	'src/screencast/screencast_common.c',
+ 	'src/screencast/ext_image_copy.c',
+@@ -81,6 +83,7 @@ executable(
+ 		iniparser,
+ 		gbm,
+ 		drm,
++		jsonc,
+ 		epoll,
+ 		eis,
+ 		xkbcommon,
+diff --git a/src/core/session.c b/src/core/session.c
+index f57328f..e7c8ca8 100644
+--- a/src/core/session.c
++++ b/src/core/session.c
+@@ -6,6 +6,7 @@
+ #include "xdpw.h"
+ #include "screencast.h"
+ #include "logger.h"
++#include "wayfire_virtual.h"
+ 
+ static const char interface_name[] = "org.freedesktop.impl.portal.Session";
+ 
+@@ -85,6 +86,10 @@ void xdpw_session_destroy(struct xdpw_session *sess) {
+ 		}
+ 	}
+ 
++	if (sess->owns_virtual_output) {
++		xdpw_wayfire_virtual_destroy(sess->virtual_output_id);
++	}
++
+ 	free(sess->session_handle);
+ 	xdpw_input_capture_session_data_free(&sess->input_capture_data);
+ 	free(sess);
+diff --git a/src/screencast/chooser.c b/src/screencast/chooser.c
+index 7d66898..b94b683 100644
+--- a/src/screencast/chooser.c
++++ b/src/screencast/chooser.c
+@@ -129,7 +129,7 @@ static char *get_toplevel_label(struct xdpw_toplevel *toplevel, enum xdpw_choose
+ 
+ static bool wlr_chooser(const struct xdpw_chooser *chooser,
+ 		struct xdpw_screencast_context *ctx, struct xdpw_screencast_target *target,
+-		uint32_t type_mask) {
++		uint32_t type_mask, struct xdpw_wlr_output *only_output) {
+ 	logprint(DEBUG, "wlroots: chooser called");
+ 
+ 	FILE *chooser_in = NULL, *chooser_out = NULL;
+@@ -144,6 +144,9 @@ static bool wlr_chooser(const struct xdpw_chooser *chooser,
+ 		if (type_mask & MONITOR) {
+ 			struct xdpw_wlr_output *out;
+ 			wl_list_for_each(out, &ctx->output_list, link) {
++				if (only_output && out != only_output) {
++					continue;
++				}
+ 				char *label = get_output_label(out, chooser->type);
+ 				fprintf(chooser_in, "%s\n", label);
+ 				free(label);
+@@ -237,7 +240,7 @@ static bool wlr_chooser_default(struct xdpw_screencast_context *ctx, struct xdpw
+ 		if (chooser->type == XDPW_CHOOSER_SIMPLE && type_mask != MONITOR) {
+ 			continue;
+ 		}
+-		ret = wlr_chooser(chooser, ctx, target, type_mask);
++		ret = wlr_chooser(chooser, ctx, target, type_mask, NULL);
+ 		if (!ret) {
+ 			logprint(DEBUG, "wlroots: chooser %s failed. Trying next one.",
+ 					default_chooser[i].cmd);
+@@ -271,7 +274,7 @@ bool xdpw_wlr_target_chooser(struct xdpw_screencast_context *ctx, struct xdpw_sc
+ 			ctx->state->config->screencast_conf.chooser_cmd
+ 		};
+ 		logprint(DEBUG, "wlroots: chooser %s (%d)", chooser.cmd, chooser.type);
+-		bool ret = wlr_chooser(&chooser, ctx, target, type_mask);
++		bool ret = wlr_chooser(&chooser, ctx, target, type_mask, NULL);
+ 		if (!ret) {
+ 			logprint(ERROR, "wlroots: chooser %s failed", chooser.cmd);
+ 			goto end;
+@@ -281,3 +284,14 @@ bool xdpw_wlr_target_chooser(struct xdpw_screencast_context *ctx, struct xdpw_sc
+ end:
+ 	return false;
+ }
++
++bool xdpw_wlr_confirm_virtual(struct xdpw_screencast_context *ctx, struct xdpw_wlr_output *output) {
++	const struct config_screencast *conf = &ctx->state->config->screencast_conf;
++	const struct xdpw_chooser chooser = {
++		.type = XDPW_CHOOSER_DMENU,
++		.cmd = conf->chooser_type == XDPW_CHOOSER_DMENU && conf->chooser_cmd
++			? conf->chooser_cmd : "wofi -d --prompt='Allow this app to share new virtual displays?'",
++	};
++	struct xdpw_screencast_target selection = {0};
++	return wlr_chooser(&chooser, ctx, &selection, MONITOR, output) && selection.output == output;
++}
+diff --git a/src/screencast/screencast.c b/src/screencast/screencast.c
+index a8fdc10..c86d73a 100644
+--- a/src/screencast/screencast.c
++++ b/src/screencast/screencast.c
+@@ -14,6 +14,7 @@
+ #include "wlr_screencast.h"
+ #include "xdpw.h"
+ #include "logger.h"
++#include "wayfire_virtual.h"
+ 
+ static const char object_path[] = "/org/freedesktop/portal/desktop";
+ static const char interface_name[] = "org.freedesktop.impl.portal.ScreenCast";
+@@ -129,6 +130,48 @@ void xdpw_screencast_instance_destroy(struct xdpw_screencast_instance *cast) {
+ 	free(cast);
+ }
+ 
++
++static bool from_portal_frontend(sd_bus_message *msg) {
++	sd_bus_creds *creds = NULL;
++	const char *owner = NULL;
++	const char *sender = sd_bus_message_get_sender(msg);
++	bool trusted = sender &&
++		sd_bus_get_name_creds(sd_bus_message_get_bus(msg), "org.freedesktop.portal.Desktop",
++			SD_BUS_CREDS_UNIQUE_NAME, &creds) >= 0 &&
++		sd_bus_creds_get_unique_name(creds, &owner) >= 0 &&
++		strcmp(sender, owner) == 0;
++	sd_bus_creds_unref(creds);
++	return trusted;
++}
++
++static bool setup_virtual_target(struct xdpw_screencast_context *ctx, struct xdpw_session *sess,
++		struct xdpw_screencast_target *target, const struct xdpw_screencast_restore_data *data) {
++	char *name = NULL;
++	int32_t id;
++	if (sess->owns_virtual_output || !xdpw_wayfire_virtual_create(&id, &name)) {
++		return false;
++	}
++	struct xdpw_wlr_output *output = NULL;
++	for (int i = 0; i < 3 && !output; i++) {
++		if (wl_display_roundtrip(ctx->state->wl_display) < 0) {
++			break;
++		}
++		output = xdpw_wlr_output_find_by_name(&ctx->output_list, name);
++	}
++	bool authorized = output && ((data && data->virtual_output) ||
++		xdpw_wlr_confirm_virtual(ctx, output));
++	free(name);
++	if (!authorized) {
++		xdpw_wayfire_virtual_destroy(id);
++		return false;
++	}
++	sess->owns_virtual_output = true;
++	sess->virtual_output_id = id;
++	target->type = MONITOR;
++	target->output = output;
++	return true;
++}
++
+ bool setup_target(struct xdpw_screencast_context *ctx, struct xdpw_session *sess, struct xdpw_screencast_restore_data *data, uint32_t type_mask) {
+ 	bool target_initialized = false;
+ 
+@@ -159,7 +202,17 @@ bool setup_target(struct xdpw_screencast_context *ctx, struct xdpw_session *sess
+ 		return false;
+ 	}
+ 	target->with_cursor = sess->screencast_data.cursor_mode == EMBEDDED;
+-	if (data) {
++	if (sess->screencast_data.screencast_instance) {
++		free(target);
++		return false;
++	}
++	if (type_mask == VIRTUAL) {
++		if (!setup_virtual_target(ctx, sess, target, data)) {
++			free(target);
++			return false;
++		}
++		target_initialized = true;
++	} else if (data && !data->virtual_output) {
+ 		target_initialized = xdpw_wlr_target_from_data(ctx, target, data);
+ 	}
+ 	if (!target_initialized) {
+@@ -212,10 +265,16 @@ bool setup_target(struct xdpw_screencast_context *ctx, struct xdpw_session *sess
+ 	}
+ 	*/
+ 
++	sess->screencast_data.screencast_instance = calloc(1, sizeof(struct xdpw_screencast_instance));
+ 	if (!sess->screencast_data.screencast_instance) {
+-		sess->screencast_data.screencast_instance = calloc(1, sizeof(struct xdpw_screencast_instance));
+-		xdpw_screencast_instance_init(ctx, sess->screencast_data.screencast_instance, target);
++		if (sess->owns_virtual_output) {
++			xdpw_wayfire_virtual_destroy(sess->virtual_output_id);
++			sess->owns_virtual_output = false;
++		}
++		free(target);
++		return false;
+ 	}
++	xdpw_screencast_instance_init(ctx, sess->screencast_data.screencast_instance, target);
+ 
+ 	switch (sess->screencast_data.screencast_instance->target->type) {
+ 	case MONITOR:
+@@ -385,8 +444,8 @@ static int method_screencast_select_sources(sd_bus_message *msg, void *data,
+ 			logprint(INFO, "dbus: option multiple: %d", multiple);
+ 		} else if (strcmp(key, "types") == 0) {
+ 			sd_bus_message_read(msg, "v", "u", &type_mask);
+-			if (!(type_mask & (MONITOR | WINDOW))) {
+-				logprint(INFO, "dbus: non-monitor non-window cast requested, not replying");
++			if (!(type_mask & (MONITOR | WINDOW | VIRTUAL))) {
++				logprint(INFO, "dbus: unsupported source type requested");
+ 				return -1;
+ 			}
+ 			logprint(INFO, "dbus: option types: %x", type_mask);
+@@ -437,6 +496,8 @@ static int method_screencast_select_sources(sd_bus_message *msg, void *data,
+ 					if (strcmp(rdKey, "output_name") == 0) {
+ 						sd_bus_message_read(msg, "v", "s", &restore_data.output_name);
+ 						logprint(INFO, "dbus: option restore_data.output_name: %s", restore_data.output_name);
++					} else if (strcmp(rdKey, "virtual_output") == 0) {
++						sd_bus_message_read(msg, "v", "b", &restore_data.virtual_output);
+ 					} else {
+ 						logprint(WARN, "dbus: unknown option %s", rdKey);
+ 						sd_bus_message_skip(msg, "v");
+@@ -490,7 +551,8 @@ static int method_screencast_select_sources(sd_bus_message *msg, void *data,
+ 		return ret;
+ 	}
+ 
+-	bool selection_canceled = !setup_target(ctx, sess, restore_data.version > 0 ? &restore_data : NULL, type_mask);
++	bool selection_canceled = ((type_mask & VIRTUAL) && !from_portal_frontend(msg)) ||
++		!setup_target(ctx, sess, restore_data.version > 0 ? &restore_data : NULL, type_mask);
+ 
+ 	ret = sd_bus_message_new_method_return(msg, &reply);
+ 	if (ret < 0) {
+@@ -583,6 +645,7 @@ static int method_screencast_start(sd_bus_message *msg, void *data,
+ 		if (strcmp(sess->session_handle, session_handle) == 0) {
+ 				logprint(DEBUG, "dbus: start: found matching session %s", sess->session_handle);
+ 				cast = sess->screencast_data.screencast_instance;
++				break;
+ 		}
+ 	}
+ 	if (!cast) {
+@@ -659,7 +722,13 @@ static int method_screencast_start(sd_bus_message *msg, void *data,
+ 			return ret;
+ 		}
+ 	}
+-	ret = sd_bus_message_append(reply, "{sv}", "source_type", "u", cast->target->type);
++	if (sess->owns_virtual_output) {
++		ret = sd_bus_message_append(reply, "{sv}", "id", "s", cast->target->output->name);
++		if (ret < 0) {
++			return ret;
++		}
++	}
++	ret = sd_bus_message_append(reply, "{sv}", "source_type", "u", sess->owns_virtual_output ? VIRTUAL : cast->target->type);
+ 	if (ret < 0) {
+ 		return ret;
+ 	}
+@@ -689,12 +758,14 @@ static int method_screencast_start(sd_bus_message *msg, void *data,
+ 		return ret;
+ 	}
+ 	if (sess->screencast_data.persist_mode != PERSIST_NONE && cast->target->output) {
+-		struct xdpw_screencast_restore_data restore_data;
+-		restore_data.output_name = cast->target->output->name;
+-		ret = sd_bus_message_append(reply, "{sv}",
+-			"restore_data", "(suv)",
+-			"wlroots", XDP_CAST_DATA_VER,
+-			"a{sv}", 1, "output_name", "s", restore_data.output_name);
++		if (sess->owns_virtual_output) {
++			ret = sd_bus_message_append(reply, "{sv}", "restore_data", "(suv)",
++				"wlroots", XDP_CAST_DATA_VER, "a{sv}", 1, "virtual_output", "b", 1);
++		} else {
++			ret = sd_bus_message_append(reply, "{sv}", "restore_data", "(suv)",
++				"wlroots", XDP_CAST_DATA_VER, "a{sv}", 1, "output_name", "s",
++				cast->target->output->name);
++		}
+ 		if (ret < 0) {
+ 			return ret;
+ 		}
+@@ -751,6 +822,10 @@ int xdpw_screencast_init(struct xdpw_state *state) {
+ 		goto fail_screencopy;
+ 	}
+ 
++	if (xdpw_wayfire_virtual_available()) {
++		state->screencast_source_types |= VIRTUAL;
++	}
++
+ 	return sd_bus_add_object_vtable(state->bus, &slot, object_path, interface_name,
+ 		screencast_vtable, state);
+ 
+diff --git a/src/screencast/wayfire_virtual.c b/src/screencast/wayfire_virtual.c
+new file mode 100644
+index 0000000..53bb1e2
+--- /dev/null
++++ b/src/screencast/wayfire_virtual.c
+@@ -0,0 +1,167 @@
++#define _DEFAULT_SOURCE
++#include "wayfire_virtual.h"
++
++#include <endian.h>
++#include <errno.h>
++#include <json-c/json.h>
++#include <poll.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "logger.h"
++
++static bool socket_address(struct sockaddr_un *addr) {
++	const char *desktop = getenv("XDG_CURRENT_DESKTOP");
++	while (desktop && *desktop) {
++		size_t length = strcspn(desktop, ":");
++		if (length == strlen("wayfire") && strncasecmp(desktop, "wayfire", length) == 0) {
++			break;
++		}
++		desktop += length;
++		if (*desktop == ':') {
++			desktop++;
++		}
++	}
++	if (!desktop || !*desktop) {
++		return false;
++	}
++
++	const char *path = getenv("WAYFIRE_SOCKET");
++	if (path && *path) {
++		return snprintf(addr->sun_path, sizeof(addr->sun_path), "%s", path)
++			< (int)sizeof(addr->sun_path);
++	}
++	const char *runtime = getenv("XDG_RUNTIME_DIR");
++	const char *display = getenv("WAYLAND_DISPLAY");
++	if (!runtime || !display || strchr(display, '/')) {
++		return false;
++	}
++	return snprintf(addr->sun_path, sizeof(addr->sun_path), "%s/wayfire-%s-.socket",
++		runtime, display) < (int)sizeof(addr->sun_path);
++}
++
++bool xdpw_wayfire_virtual_available(void) {
++	struct sockaddr_un addr = { .sun_family = AF_UNIX };
++	return socket_address(&addr) && access(addr.sun_path, W_OK) == 0;
++}
++
++static int64_t monotonic_ms(void) {
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++static bool transfer(int fd, void *buffer, size_t size, bool write, int64_t deadline) {
++	char *p = buffer;
++	while (size) {
++		int64_t remaining = deadline - monotonic_ms();
++		if (remaining <= 0) {
++			return false;
++		}
++		struct pollfd pollfd = { .fd = fd, .events = write ? POLLOUT : POLLIN };
++		int ready = poll(&pollfd, 1, (int)remaining);
++		if (ready < 0 && errno == EINTR) {
++			continue;
++		}
++		if (ready <= 0) {
++			return false;
++		}
++		ssize_t n = write ? send(fd, p, size, MSG_NOSIGNAL) : recv(fd, p, size, 0);
++		if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
++			continue;
++		}
++		if (n <= 0) {
++			return false;
++		}
++		p += n;
++		size -= n;
++	}
++	return true;
++}
++
++static json_object *call(const char *method, json_object *data) {
++	json_object *request = json_object_new_object();
++	json_object_object_add(request, "method", json_object_new_string(method));
++	json_object_object_add(request, "data", data);
++	const char *payload = json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN);
++	struct sockaddr_un addr = { .sun_family = AF_UNIX };
++	json_object *reply = NULL;
++	int fd = -1;
++	if (!socket_address(&addr)) {
++		goto done;
++	}
++	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
++	if (fd < 0 || connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
++		goto done;
++	}
++	int64_t deadline = monotonic_ms() + 1500;
++	uint32_t send_length = strlen(payload);
++	uint32_t length = htole32(send_length);
++	if (!transfer(fd, &length, sizeof(length), true, deadline) ||
++			!transfer(fd, (void *)payload, send_length, true, deadline) ||
++			!transfer(fd, &length, sizeof(length), false, deadline)) {
++		goto done;
++	}
++	length = le32toh(length);
++	if (length == 0 || length > 1024 * 1024) {
++		goto done;
++	}
++	char *body = calloc(length + 1, 1);
++	if (body && transfer(fd, body, length, false, deadline)) {
++		reply = json_tokener_parse(body);
++	}
++	free(body);
++	json_object *result;
++	if (!json_object_object_get_ex(reply, "result", &result) ||
++			!json_object_is_type(result, json_type_string) ||
++			strcmp(json_object_get_string(result), "ok") != 0) {
++		json_object_put(reply);
++		reply = NULL;
++	}
++
++done:
++	if (fd >= 0) {
++		close(fd);
++	}
++	json_object_put(request);
++	if (!reply) {
++		logprint(WARN, "wayfire: IPC request %s failed", method);
++	}
++	return reply;
++}
++
++bool xdpw_wayfire_virtual_create(int32_t *id, char **name) {
++	json_object *data = json_object_new_object();
++	json_object_object_add(data, "width", json_object_new_int(1920));
++	json_object_object_add(data, "height", json_object_new_int(1080));
++	json_object *reply = call("wayfire/create-headless-output", data);
++	json_object *output, *value;
++	bool created = json_object_object_get_ex(reply, "output", &output) &&
++		json_object_object_get_ex(output, "id", &value) &&
++		json_object_is_type(value, json_type_int);
++	if (created) {
++		*id = json_object_get_int(value);
++		if (json_object_object_get_ex(output, "name", &value) &&
++				json_object_is_type(value, json_type_string)) {
++			*name = strdup(json_object_get_string(value));
++		}
++		if (!*name) {
++			xdpw_wayfire_virtual_destroy(*id);
++			created = false;
++		}
++	}
++	json_object_put(reply);
++	return created;
++}
++
++void xdpw_wayfire_virtual_destroy(int32_t id) {
++	json_object *data = json_object_new_object();
++	json_object_object_add(data, "output-id", json_object_new_int(id));
++	json_object_put(call("wayfire/destroy-headless-output", data));
++}
