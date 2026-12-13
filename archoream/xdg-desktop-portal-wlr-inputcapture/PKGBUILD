@@ -36,6 +36,7 @@ source=(
   wlr-portals.conf
   wayfire-inputcapture.patch
   initialize-capture-buffer.patch
+  cancel-pending-capture-frame.patch
   pico-input-capture-v1.xml
 )
 sha512sums=(
@@ -44,6 +45,7 @@ sha512sums=(
   '71f3383c3f62100dc669c519d107614a4566e808deddf66a179dd2bf175dc272a2390965cf38cd11dc4f0db0dc5cc7104712805034b9bced5874d62b03a579c2'
   '8cd3ad7e40675e065590fb5967cc0bd3c2aa701ed91aa1a45e87142a8e5138728dc4d76dfc1d2d798eb8b6488a5a6bb4298328eb0a7dc0a77285740c4ae8cb92'
   '57afe88e4ffa58174b1b6f775c257823bff3ea9c9816dc606d9db1cd412055da957d8ef90af118faae9dbb5c9ac1bc43fc82e21b697c280c7b19640a8d6f5911'
+  '1b4ddb8c3cf261d3d37016055e2e328698ca8ff1c5d2f9cd8160c505491be5dcc1e07379380b37325b205e29789f06916484407f7592ad5defae7d4e1751daad'
   'd29f95f3a54c26ee9000534a4c2f61f3e39b3de5aa0d79e734906c5db775f6d6c875d3f2e7dbf2a63ad9f77fb9db56328348e6feb55082830b7c54bd6038393a'
 )
 
@@ -52,6 +54,7 @@ prepare() {
   patch -Np1 -i "$srcdir/inputcapture-$_inputcapture_commit.patch"
   patch -Np1 -i "$srcdir/wayfire-inputcapture.patch"
   patch -Np1 -i "$srcdir/initialize-capture-buffer.patch"
+  patch -Np1 -i "$srcdir/cancel-pending-capture-frame.patch"
   install -m644 "$srcdir/pico-input-capture-v1.xml" protocols/
 }
 

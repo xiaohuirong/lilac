@@ -1,0 +1,107 @@
+--- a/include/ext_image_copy.h
++++ b/include/ext_image_copy.h
+@@ -4,6 +4,7 @@
+ #include "screencast_common.h"
+ 
+ void xdpw_ext_ic_frame_capture(struct xdpw_screencast_instance *cast);
++void xdpw_ext_ic_cancel_frame(struct xdpw_screencast_instance *cast);
+ int xdpw_ext_ic_session_init(struct xdpw_screencast_instance *cast);
+ void xdpw_ext_ic_session_close(struct xdpw_screencast_instance *cast);
+ 
+--- a/src/screencast/ext_image_copy.c
++++ b/src/screencast/ext_image_copy.c
+@@ -319,6 +319,9 @@
+ }
+ 
+ void xdpw_ext_ic_frame_capture(struct xdpw_screencast_instance *cast) {
++	if (cast->ext_session.frame) {
++		return;
++	}
+ 	logprint(TRACE, "ext: start screencopy");
+ 	if (cast->current_frame.xdpw_buffer == NULL) {
+ 		logprint(ERROR, "ext: started frame without buffer");
+@@ -328,11 +331,21 @@
+ 	ext_register_frame_cb(cast);
+ }
+ 
++void xdpw_ext_ic_cancel_frame(struct xdpw_screencast_instance *cast) {
++	if (!cast->ext_session.frame) {
++		return;
++	}
++
++	ext_image_copy_capture_frame_v1_destroy(cast->ext_session.frame);
++	cast->ext_session.frame = NULL;
++	if (cast->current_frame.xdpw_buffer) {
++		cast->current_frame.xdpw_buffer->capture_initialized = false;
++	}
++	cast->current_frame.damage.size = 0;
++}
++
+ void xdpw_ext_ic_session_close(struct xdpw_screencast_instance *cast) {
+-	if (cast->ext_session.frame) {
+-		ext_image_copy_capture_frame_v1_destroy(cast->ext_session.frame);
+-		cast->ext_session.frame = NULL;
+-	}
++	xdpw_ext_ic_cancel_frame(cast);
+ 	if (cast->ext_session.capture_session) {
+ 		ext_image_copy_capture_session_v1_destroy(cast->ext_session.capture_session);
+ 		cast->ext_session.capture_session = NULL;
+--- a/src/screencast/pipewire_screencast.c
++++ b/src/screencast/pipewire_screencast.c
+@@ -12,6 +12,7 @@
+ #include <assert.h>
+ #include <libdrm/drm_fourcc.h>
+ 
++#include "ext_image_copy.h"
+ #include "screencast.h"
+ #include "wlr_screencast.h"
+ #include "xdpw.h"
+@@ -353,6 +354,13 @@
+ 	cast->process_retry = NULL;
+ }
+ 
++static void pwr_cancel_capture(struct xdpw_screencast_instance *cast) {
++	if (cast->ctx->ext_image_copy_capture_manager
++			&& cast->ctx->ext_output_image_capture_source_manager) {
++		xdpw_ext_ic_cancel_frame(cast);
++	}
++}
++
+ static void pwr_handle_stream_state_changed(void *data,
+ 		enum pw_stream_state old, enum pw_stream_state state, const char *error) {
+ 	struct xdpw_screencast_instance *cast = data;
+@@ -369,8 +377,12 @@
+ 		xdpw_wlr_frame_capture(cast);
+ 		break;
+ 	case PW_STREAM_STATE_PAUSED:
+-		if (old == PW_STREAM_STATE_STREAMING && cast->current_frame.pw_buffer) {
+-			xdpw_pwr_enqueue_buffer(cast);
++		cast->pwr_stream_state = false;
++		if (old == PW_STREAM_STATE_STREAMING) {
++			pwr_cancel_capture(cast);
++			if (cast->current_frame.pw_buffer) {
++				xdpw_pwr_enqueue_buffer(cast);
++			}
+ 		}
+ 		// fall through
+ 	default:
+@@ -580,14 +592,15 @@
+ 
+ 	logprint(DEBUG, "pipewire: remove buffer event handle");
+ 
++	if (cast->current_frame.pw_buffer == buffer) {
++		pwr_cancel_capture(cast);
++		cast->current_frame.pw_buffer = NULL;
++		cast->current_frame.xdpw_buffer = NULL;
++	}
+ 	struct xdpw_buffer *xdpw_buffer = buffer->user_data;
+ 	if (xdpw_buffer) {
+ 		wl_list_remove(&xdpw_buffer->link);
+ 		xdpw_buffer_destroy(xdpw_buffer);
+-	}
+-	if (cast->current_frame.pw_buffer == buffer) {
+-		cast->current_frame.pw_buffer = NULL;
+-		cast->current_frame.xdpw_buffer = NULL;
+ 	}
+ 	for (uint32_t plane = 0; plane < buffer->buffer->n_datas; plane++) {
+ 		buffer->buffer->datas[plane].fd = -1;
