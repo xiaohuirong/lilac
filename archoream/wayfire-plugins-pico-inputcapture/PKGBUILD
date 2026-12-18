@@ -1,0 +1,23 @@
+# Maintainer: Hoream <hoream@qq.com>
+
+pkgname=wayfire-plugins-pico-inputcapture
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Wayfire pointer barriers and input capture bridge for the wlr desktop portal'
+arch=(x86_64)
+url='https://github.com/xiaohuirong/wayfire-plugins-pico-inputcapture'
+license=(MIT)
+depends=(glibc gcc-libs wayfire-git wayland)
+makedepends=(meson pkgconf)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha512sums=('404686038bd984bf90990bc6cd6f96fa35862a979310cb3fc972f73ff04cf6a70672e187ea6374240f7cea7287f44344409dad0494f7b79bb6d39c16649b3638')
+
+build() {
+  arch-meson "$pkgname-$pkgver" build
+  meson compile -C build
+}
+
+package() {
+  meson install -C build --destdir "$pkgdir"
+  install -Dm644 "$pkgname-$pkgver/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

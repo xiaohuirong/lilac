@@ -1,0 +1,488 @@
+diff --git a/include/input_capture_common.h b/include/input_capture_common.h
+index ef48bba..ebe034a 100644
+--- a/include/input_capture_common.h
++++ b/include/input_capture_common.h
+@@ -8,6 +8,9 @@ struct xdpw_input_capture_session_data {
+   uint32_t capabilities;
+   bool enabled;
+   struct eis_device *device;
++  struct eis_client *client;
++  struct pico_input_capture_v1 *bridge;
++  bool bridge_active;
+   
+   uint32_t activation_id;
+   
+diff --git a/protocols/meson.build b/protocols/meson.build
+index e7e6ccb..a79b603 100644
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -17,6 +17,7 @@ client_protocols = [
+ 	'pointer-constraints-unstable-v1.xml',
+ 	'wlr-layer-shell-unstable-v1.xml',
+ 	'xdg-shell.xml',
++	'pico-input-capture-v1.xml',
+ ]
+ 
+ wl_proto_files = []
+diff --git a/src/input_capture/input_capture.c b/src/input_capture/input_capture.c
+index 2ee4440..8fbbda3 100644
+--- a/src/input_capture/input_capture.c
++++ b/src/input_capture/input_capture.c
+@@ -2,6 +2,9 @@
+ 
+ #include "xdpw.h"
+ #include "logger.h"
++#include "pico-input-capture-v1-client-protocol.h"
++#include <math.h>
++#include <strings.h>
+ 
+ #include "wlr-layer-shell-unstable-v1-client-protocol.h"
+ #include "pointer-constraints-unstable-v1-client-protocol.h"
+@@ -40,6 +43,10 @@ static struct xdpw_input_capture_data interface_data = {
+   .active_session = NULL
+ };
+ 
++static uint32_t pico_bridge_global;
++static bool wayfire_session;
++static struct xdpw_session *pending_eis_client;
++
+ /* --- forward declarations --- */
+ // dbus properties
+ static int dbus_property_SupportedCapabilities(sd_bus *, const char *, const char *, const char *, sd_bus_message *, void *, sd_bus_error *);
+@@ -77,6 +84,7 @@ static void wayland_handle_layer_surface_closed(void *, struct zwlr_layer_surfac
+ static void wayland_registry_global(void *, struct wl_registry *, uint32_t, const char *, uint32_t);
+ static void wayland_registry_global_remove(void *, struct wl_registry *, uint32_t);
+ static void cleanup_session_wayland(struct xdpw_session *);
++static void pico_bridge_stop(struct xdpw_input_capture_session_data *);
+ 
+ static void wayland_handle_pointer_enter(void *, struct wl_pointer *, uint32_t, struct wl_surface *, wl_fixed_t, wl_fixed_t);
+ static void wayland_handle_pointer_leave(void *, struct wl_pointer *, uint32_t, struct wl_surface *);
+@@ -187,6 +195,25 @@ static void free_barrier_list(struct xdpw_input_capture_barrier *list) {
+ 
+ void xdpw_input_capture_session_data_free(struct xdpw_input_capture_session_data *ic) {
+   if (!ic) return;
++  if (pending_eis_client && &pending_eis_client->input_capture_data == ic) {
++    pending_eis_client = NULL;
++  }
++  if (interface_data.active_session &&
++      &interface_data.active_session->input_capture_data == ic) {
++    interface_data.active_session = NULL;
++  }
++  pico_bridge_stop(ic);
++  if (ic->client) {
++    eis_client_set_user_data(ic->client, NULL);
++  }
++  if (ic->device) {
++    eis_device_remove(ic->device);
++    eis_device_unref(ic->device);
++  }
++  if (ic->client) {
++    eis_client_disconnect(ic->client);
++    eis_client_unref(ic->client);
++  }
+   free_barrier_list(ic->barriers);
+ }
+ 
+@@ -459,20 +486,30 @@ static int dbus_method_GetZones(sd_bus_message *m, void *userdata, sd_bus_error
+   r = sd_bus_message_open_container(reply, 'a', "(uuii)");
+   if (r < 0) goto cleanup;
+ 
+-  struct xdpw_input_capture_output *iter;
+-  wl_list_for_each(iter, &interface_data.output_list, link) {
+-    if (iter->ready) {
+-      r = sd_bus_message_append(
+-        reply, 
+-        "(uuii)",
+-        iter->width,
+-        iter->height,
+-        iter->x,
+-        iter->y
+-      );
+-      if (r < 0) {
+-        logprint(ERROR, "GetZones: Failed to append zone: %s", strerror(-r));
+-        goto cleanup;
++  if (wayfire_session) {
++    struct xdpw_wlr_output *output;
++    wl_list_for_each(output, &interface_data.xdpw_state->screencast.output_list, link) {
++      if (!output->xdg_output || output->width <= 0 || output->height <= 0) continue;
++      r = sd_bus_message_append(reply, "(uuii)", (uint32_t)output->width,
++                                (uint32_t)output->height, output->x, output->y);
++      if (r < 0) goto cleanup;
++    }
++  } else {
++    struct xdpw_input_capture_output *iter;
++    wl_list_for_each(iter, &interface_data.output_list, link) {
++      if (iter->ready) {
++        r = sd_bus_message_append(
++          reply,
++          "(uuii)",
++          iter->width,
++          iter->height,
++          iter->x,
++          iter->y
++        );
++        if (r < 0) {
++          logprint(ERROR, "GetZones: Failed to append zone: %s", strerror(-r));
++          goto cleanup;
++        }
+       }
+     }
+   }
+@@ -634,6 +671,12 @@ static int dbus_method_SetPointerBarriers(sd_bus_message *m, void *userdata, sd_
+ 
+   logprint(DEBUG, "SetPointerBarriers: successfully updated barriers for session %s", session_handle);
+ 
++  if (context->input_capture_data.bridge) {
++    pico_bridge_stop(&context->input_capture_data);
++    context->input_capture_data.enabled = false;
++    if (interface_data.active_session == context) interface_data.active_session = NULL;
++  }
++
+   // construct reply
+   // signature: ua{sv}
+   r = sd_bus_message_new_method_return(m, &reply);
+@@ -682,6 +725,98 @@ cleanup:
+   return r;
+ }
+ 
++static void pico_bridge_activated(void *data, struct pico_input_capture_v1 *bridge,
++                                 uint32_t barrier, wl_fixed_t x, wl_fixed_t y) {
++  struct xdpw_session *session = data;
++  struct xdpw_input_capture_session_data *ic = &session->input_capture_data;
++  if (!ic->device) {
++    pico_input_capture_v1_release(bridge, 0, 0, 0);
++    wl_display_flush(interface_data.wl_display);
++    return;
++  }
++  ic->bridge_active = true;
++  dbus_signal_Activated(interface_data.bus, session, barrier,
++                       wl_fixed_to_double(x), wl_fixed_to_double(y));
++  eis_device_start_emulating(ic->device, ic->activation_id);
++}
++
++static void pico_bridge_deactivated(void *data, struct pico_input_capture_v1 *bridge,
++                                   wl_fixed_t x, wl_fixed_t y) {
++  struct xdpw_session *session = data;
++  struct xdpw_input_capture_session_data *ic = &session->input_capture_data;
++  if (!ic->bridge_active) return;
++  ic->bridge_active = false;
++  if (ic->device) eis_device_stop_emulating(ic->device);
++  dbus_signal_Deactivated(interface_data.bus, session,
++                         wl_fixed_to_double(x), wl_fixed_to_double(y));
++}
++
++static void pico_bridge_motion(void *data, struct pico_input_capture_v1 *bridge,
++                              wl_fixed_t x, wl_fixed_t y) {
++  struct xdpw_input_capture_session_data *ic = &((struct xdpw_session *)data)->input_capture_data;
++  if (!ic->bridge_active || !ic->device || !(ic->capabilities & 2)) return;
++  eis_device_pointer_motion(ic->device, wl_fixed_to_double(x), wl_fixed_to_double(y));
++  eis_device_frame(ic->device, eis_now(interface_data.eis_context));
++}
++
++static void pico_bridge_button(void *data, struct pico_input_capture_v1 *bridge,
++                              uint32_t button, uint32_t pressed) {
++  struct xdpw_input_capture_session_data *ic = &((struct xdpw_session *)data)->input_capture_data;
++  if (!ic->bridge_active || !ic->device || !(ic->capabilities & 2)) return;
++  eis_device_button_button(ic->device, button, pressed);
++  eis_device_frame(ic->device, eis_now(interface_data.eis_context));
++}
++
++static void pico_bridge_scroll(void *data, struct pico_input_capture_v1 *bridge,
++                              uint32_t axis, wl_fixed_t delta, int32_t discrete) {
++  struct xdpw_input_capture_session_data *ic = &((struct xdpw_session *)data)->input_capture_data;
++  if (!ic->bridge_active || !ic->device || !(ic->capabilities & 2)) return;
++  const bool horizontal = axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL;
++  if (discrete) {
++    eis_device_scroll_discrete(ic->device, horizontal ? discrete : 0, horizontal ? 0 : discrete);
++  } else if (delta) {
++    double value = wl_fixed_to_double(delta);
++    eis_device_scroll_delta(ic->device, horizontal ? value : 0, horizontal ? 0 : value);
++  } else {
++    eis_device_scroll_stop(ic->device, horizontal, !horizontal);
++  }
++  eis_device_frame(ic->device, eis_now(interface_data.eis_context));
++}
++
++static void pico_bridge_key(void *data, struct pico_input_capture_v1 *bridge,
++                           uint32_t key, uint32_t pressed) {
++  struct xdpw_input_capture_session_data *ic = &((struct xdpw_session *)data)->input_capture_data;
++  if (!ic->bridge_active || !ic->device || !(ic->capabilities & 1)) return;
++  eis_device_keyboard_key(ic->device, key, pressed);
++  eis_device_frame(ic->device, eis_now(interface_data.eis_context));
++}
++
++static const struct pico_input_capture_v1_listener pico_bridge_listener = {
++  .activated = pico_bridge_activated,
++  .deactivated = pico_bridge_deactivated,
++  .motion = pico_bridge_motion,
++  .button = pico_bridge_button,
++  .scroll = pico_bridge_scroll,
++  .key = pico_bridge_key,
++};
++
++static void pico_bridge_stop(struct xdpw_input_capture_session_data *ic) {
++  if (ic->bridge_active && ic->device) eis_device_stop_emulating(ic->device);
++  ic->bridge_active = false;
++  if (ic->bridge) {
++    pico_input_capture_v1_destroy(ic->bridge);
++    ic->bridge = NULL;
++    wl_display_flush(interface_data.wl_display);
++  }
++}
++
++static void pico_bridge_arm(struct xdpw_input_capture_session_data *ic) {
++  if (ic->enabled && ic->bridge && ic->device) {
++    pico_input_capture_v1_arm(ic->bridge);
++    wl_display_flush(interface_data.wl_display);
++  }
++}
++
+ static int dbus_method_Enable(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
+   int r;
+   const char *session_handle = NULL;
+@@ -712,6 +847,27 @@ static int dbus_method_Enable(sd_bus_message *m, void *userdata, sd_bus_error *r
+     return -EBUSY;
+   }
+ 
++  if (wayfire_session) {
++    if (!pico_bridge_global || !context->input_capture_data.barriers) {
++      sd_bus_error_setf(ret_error, "org.freedesktop.portal.Error.NotSupported",
++                      "Enable the pico-inputcapture Wayfire plugin and set pointer barriers first");
++      return -EOPNOTSUPP;
++    }
++    struct xdpw_input_capture_session_data *ic = &context->input_capture_data;
++    ic->bridge = wl_registry_bind(interface_data.wl_registry, pico_bridge_global,
++                                 &pico_input_capture_v1_interface, 1);
++    if (!ic->bridge) return -ENOMEM;
++    pico_input_capture_v1_add_listener(ic->bridge, &pico_bridge_listener, context);
++    for (struct xdpw_input_capture_barrier *barrier = ic->barriers; barrier; barrier = barrier->next) {
++      pico_input_capture_v1_add_barrier(ic->bridge, barrier->id,
++                                      barrier->x1, barrier->y1, barrier->x2, barrier->y2);
++    }
++    ic->enabled = true;
++    interface_data.active_session = context;
++    pico_bridge_arm(ic);
++    goto send_reply;
++  }
++
+   if (!interface_data.wl_compositor || !interface_data.wl_layer_shell ||
+       !interface_data.wl_seat || !interface_data.wl_pointer_constraints ||
+       !interface_data.wl_keyboard_shortcuts_manager) {
+@@ -810,6 +966,7 @@ cleanup_reply:
+ static void cleanup_session_wayland(struct xdpw_session *context) {
+   if (!context) return;
+ 
++  pico_bridge_stop(&context->input_capture_data);
+   logprint(DEBUG, "cleaning up wayland resources for session %s", (context->session_handle) ? context->session_handle : "UNKNOWN");
+ 
+   if (context->input_capture_data.wl_keyboard_inhibitor) {
+@@ -951,8 +1108,9 @@ static int dbus_helper_parse_Release_options(sd_bus_message *m, uint32_t *activa
+ 
+         sd_bus_message_exit_container(m);
+         if (r < 0) return r;
+-
+       }
++      r = sd_bus_message_exit_container(m); // variant
++      if (r < 0) return r;
+     } else {
+       logprint(DEBUG, "Skipping unknown option: %s", key);
+       sd_bus_message_skip(m, "v");
+@@ -983,7 +1141,7 @@ static int dbus_method_Release(sd_bus_message *m, void *userdata, sd_bus_error *
+   const char *session_handle = NULL;
+   const char *app_id = NULL;
+   uint32_t activation_id = 0;
+-  double cursor_position_x = 0, cursor_position_y = 0;
++  double cursor_position_x = NAN, cursor_position_y = NAN;
+   sd_bus_message *reply = NULL;
+ 
+   r = sd_bus_message_read(m, "os", &session_handle, &app_id);
+@@ -1006,6 +1164,17 @@ static int dbus_method_Release(sd_bus_message *m, void *userdata, sd_bus_error *
+ 
+   logprint(DEBUG, "Release call with session_handle %s", session_handle);
+ 
++  struct xdpw_input_capture_session_data *ic = &context->input_capture_data;
++  if (ic->bridge) {
++    const bool has_pos = isfinite(cursor_position_x) && isfinite(cursor_position_y) &&
++      fabs(cursor_position_x) < 8388608.0 && fabs(cursor_position_y) < 8388608.0;
++    pico_input_capture_v1_release(ic->bridge, has_pos,
++      has_pos ? wl_fixed_from_double(cursor_position_x) : 0,
++      has_pos ? wl_fixed_from_double(cursor_position_y) : 0);
++    wl_display_flush(interface_data.wl_display);
++    return sd_bus_reply_method_return(m, "ua{sv}", 0U, 0);
++  }
++
+   if (context->input_capture_data.enabled) {
+     cleanup_session_wayland(context);
+     context->input_capture_data.enabled = false;
+@@ -1055,6 +1224,10 @@ static int dbus_method_ConnectToEIS(sd_bus_message *m, void *userdata, sd_bus_er
+   
+   logprint(DEBUG, "ConnectToEIS: Setting up EIS socket for session %s (app: %s)", session_handle, app_id);
+ 
++  if (pending_eis_client || context->input_capture_data.client) {
++    sd_bus_error_setf(ret_error, "org.freedesktop.portal.Error.Failed", "An EIS client is already connecting or connected");
++    return -EBUSY;
++  }
+   int client_fd = eis_backend_fd_add_client(interface_data.eis_context);
+   if (client_fd < 0) {
+     sd_bus_error_setf(ret_error, "org.freedesktop.portal.Error.Failed", "Failed to add EIS client: %s", strerror(-client_fd));
+@@ -1071,6 +1244,7 @@ static int dbus_method_ConnectToEIS(sd_bus_message *m, void *userdata, sd_bus_er
+   if (r < 0) goto cleanup;
+ 
+   r = sd_bus_send(sd_bus_message_get_bus(m), reply, NULL);
++  if (r >= 0) pending_eis_client = context;
+ 
+ cleanup:
+   sd_bus_message_unref(reply);
+@@ -1270,64 +1444,76 @@ static struct xdpw_session *eis_helper_find_session(const char *session_path) {
+ }
+ 
+ static void eis_helper_handle_event(struct eis_event *event) {
+-  logprint(DEBUG, "EIS Event: %s", eis_event_type_to_string(eis_event_get_type(event)));
+-
+   switch (eis_event_get_type(event)) {
+     case EIS_EVENT_CLIENT_CONNECT: {
+       struct eis_client *client = eis_event_get_client(event);
+-      logprint(DEBUG, "New EIS client connected");
++      struct xdpw_session *session = pending_eis_client;
++      pending_eis_client = NULL;
++      if (!session || eis_client_is_sender(client)) {
++        eis_client_disconnect(client);
++        break;
++      }
++      struct xdpw_input_capture_session_data *ic = &session->input_capture_data;
++      ic->client = eis_client_ref(client);
++      eis_client_set_user_data(client, session);
+       eis_client_connect(client);
++      struct eis_seat *seat = eis_client_new_seat(client, session->session_handle);
++      if (!seat) {
++        eis_client_disconnect(client);
++        break;
++      }
++      if (ic->capabilities & 1) eis_seat_configure_capability(seat, EIS_DEVICE_CAP_KEYBOARD);
++      if (ic->capabilities & 2) {
++        eis_seat_configure_capability(seat, EIS_DEVICE_CAP_POINTER);
++        eis_seat_configure_capability(seat, EIS_DEVICE_CAP_BUTTON);
++        eis_seat_configure_capability(seat, EIS_DEVICE_CAP_SCROLL);
++      }
++      eis_seat_add(seat);
++      eis_seat_unref(seat);
+       break;
+     }
+     case EIS_EVENT_CLIENT_DISCONNECT: {
+       struct eis_client *client = eis_event_get_client(event);
+-      struct xdpw_session *context = (struct xdpw_session *)eis_client_get_user_data(client);
+-      if (context) {
+-        context->input_capture_data.device = NULL;
+-        logprint(DEBUG, "EIS client disconnected (session_path: %s)", context->session_handle);
++      struct xdpw_session *session = eis_client_get_user_data(client);
++      if (!session) break;
++      struct xdpw_input_capture_session_data *ic = &session->input_capture_data;
++      pico_bridge_stop(ic);
++      ic->enabled = false;
++      if (interface_data.active_session == session) interface_data.active_session = NULL;
++      if (ic->device) {
++        eis_device_unref(ic->device);
++        ic->device = NULL;
+       }
++      eis_client_set_user_data(client, NULL);
++      eis_client_unref(ic->client);
++      ic->client = NULL;
+       break;
+     }
+     case EIS_EVENT_SEAT_BIND: {
+       struct eis_seat *seat = eis_event_get_seat(event);
+-      struct eis_client *client = eis_seat_get_client(seat);
+-
+-      const char *seat_name = eis_seat_get_name(seat);
+-      logprint(DEBUG, "EIS client bound seat: %s", seat_name);
+-
+-      struct xdpw_session *context = eis_helper_find_session(seat_name);
+-      if (!context) {
+-        logprint(ERROR, "EIS Error: unknown session_path used as seat name: %s", seat_name);
+-        eis_client_disconnect(client);
+-        return;
+-      }
+-
+-      logprint(DEBUG, "Linking EIS client to session %s", context->session_handle);
+-      eis_client_set_user_data(client, context);
+-
+-      if (context->input_capture_data.capabilities & 1) eis_seat_configure_capability(seat, EIS_DEVICE_CAP_KEYBOARD);
+-      if (context->input_capture_data.capabilities & 2) eis_seat_configure_capability(seat, EIS_DEVICE_CAP_POINTER);
+-      if (context->input_capture_data.capabilities & 4) eis_seat_configure_capability(seat, EIS_DEVICE_CAP_TOUCH);
+-      eis_seat_add(seat);
+-
+-      logprint(DEBUG, "Creating new virtual device for session %s", context->session_handle);
+-
++      struct xdpw_session *session = eis_client_get_user_data(eis_seat_get_client(seat));
++      if (!session) break;
++      struct xdpw_input_capture_session_data *ic = &session->input_capture_data;
++      if (ic->device) break;
+       struct eis_device *device = eis_seat_new_device(seat);
+-      eis_device_configure_name(device, "Portal Virtual Input");
++      if (!device) break;
++      eis_device_configure_name(device, "Wayland Input Capture");
+       eis_device_configure_type(device, EIS_DEVICE_TYPE_VIRTUAL);
+-      
+-      if (context->input_capture_data.capabilities & 1) eis_device_configure_capability(device, EIS_DEVICE_CAP_KEYBOARD);
+-      if (context->input_capture_data.capabilities & 2) eis_device_configure_capability(device, EIS_DEVICE_CAP_POINTER);
+-      if (context->input_capture_data.capabilities & 4) eis_device_configure_capability(device, EIS_DEVICE_CAP_TOUCH);
+-      
++      const enum eis_device_capability capabilities[] = {
++        EIS_DEVICE_CAP_KEYBOARD, EIS_DEVICE_CAP_POINTER, EIS_DEVICE_CAP_BUTTON, EIS_DEVICE_CAP_SCROLL,
++      };
++      for (size_t i = 0; i < sizeof(capabilities) / sizeof(capabilities[0]); i++) {
++        if (eis_event_seat_has_capability(event, capabilities[i])) {
++          eis_device_configure_capability(device, capabilities[i]);
++        }
++      }
+       eis_device_add(device);
+       eis_device_resume(device);
+-
+-      context->input_capture_data.device = device;
++      ic->device = device;
++      pico_bridge_arm(ic);
+       break;
+     }
+-    default: 
+-      logprint(TRACE, "EIS event not handled: %s", eis_event_type_to_string(eis_event_get_type(event)));
++    default:
+       break;
+   }
+ }
+@@ -1336,7 +1522,9 @@ static void wayland_registry_global(void *data, struct wl_registry *registry,
+                                     uint32_t name, const char *interface, uint32_t version) {
+   struct xdpw_input_capture_data *d = (struct xdpw_input_capture_data *)data;
+ 
+-  if (strcmp(interface, wl_compositor_interface.name) == 0) {
++  if (strcmp(interface, pico_input_capture_v1_interface.name) == 0) {
++    pico_bridge_global = name;
++  } else if (strcmp(interface, wl_compositor_interface.name) == 0) {
+     d->wl_compositor = wl_registry_bind(registry, name, &wl_compositor_interface, 4);
+     logprint(DEBUG, "Wayland: bound wl_compositor");
+   } else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
+@@ -1366,6 +1554,16 @@ static void wayland_registry_global(void *data, struct wl_registry *registry,
+ 
+ static void wayland_registry_global_remove(void *data, struct wl_registry *registry, uint32_t name) {
+   struct xdpw_input_capture_data *d = (struct xdpw_input_capture_data *)data;
++  if (name == pico_bridge_global) {
++    pico_bridge_global = 0;
++    if (d->active_session) {
++      struct xdpw_input_capture_session_data *ic = &d->active_session->input_capture_data;
++      pico_bridge_stop(ic);
++      ic->enabled = false;
++      dbus_signal_Disabled(d->bus, d->active_session->session_handle);
++      d->active_session = NULL;
++    }
++  }
+   struct xdpw_input_capture_output *iter, *tmp;
+ 
+   wl_list_for_each_safe(iter, tmp, &d->output_list, link) {
+@@ -1656,6 +1854,8 @@ int xdpw_input_capture_init(struct xdpw_state *state) {
+   int r;
+   struct eis *eis_context = NULL;
+ 
++  const char *desktop = getenv("XDG_CURRENT_DESKTOP");
++  wayfire_session = desktop && strcasecmp(desktop, "Wayfire") == 0;
+   wl_list_init(&interface_data.output_list);
+ 
+   // use the existing bus and display from the main state

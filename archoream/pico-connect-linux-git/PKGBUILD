@@ -1,0 +1,71 @@
+# Maintainer: Hoream <hoream@qq.com>
+
+_pkgname=pico-connect-linux
+pkgname=pico-connect-linux-git
+pkgver=0.0.1.r91.g84683335
+pkgrel=1
+pkgdesc='Desktop and SteamVR streaming host for PICO headsets'
+arch=(x86_64)
+url='https://github.com/xkeyC/pico-connect-linux'
+license=(AGPL-3.0-or-later)
+depends=(
+  ffmpeg fontconfig glibc gst-plugin-pipewire gst-plugins-bad gst-plugins-base
+  gst-plugins-good gstreamer libgcc libglvnd libpulse libstdc++ libx11
+  libxcursor libxi libxkbcommon libxrandr pipewire-audio procps-ng
+  vulkan-icd-loader wayland xdg-desktop-portal xdg-utils
+)
+makedepends=(git openvr pkgconf protobuf rust vulkan-headers)
+optdepends=(
+  'bubblewrap: keep screencopy buffering off disk on niri'
+  'pipewire-pulse: headset audio routing and microphone integration'
+  'wayfire-plugins-pico-inputcapture: Wayfire pointer barriers with the matching portal'
+  'wf-recorder: accelerated screencopy capture on niri'
+  'wqy-microhei: font coverage for the Chinese interface'
+  'xdg-desktop-portal-wlr-inputcapture: Wayfire screen sharing and keyboard/mouse handoff'
+  'xorg-xrandr: display detection and layout on X11'
+)
+provides=("$_pkgname")
+conflicts=("$_pkgname")
+options=(!lto)
+source=(
+  "$_pkgname::git+$url.git#branch=main"
+  pico-connect-gui.desktop
+  70-pico-connect-linux.rules
+  pico-connect-linux.conf
+)
+sha256sums=(
+  'SKIP'
+  'acd80fbc57343e6c334bc50f8480e469228890c8a4247e2c1d615c9c3e62f9ad'
+  'e64d4c9248fd1168c237294957abbb805ffa5e890b4812cb941457174d292796'
+  'a771c9695d7283f7771adc00b680bd27391e6ac00e9fd026f4796067ee9a87eb'
+)
+
+pkgver() {
+  cd "$_pkgname"
+  local version
+  version=$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)
+  printf '%s.r%s.g%s\n' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short=8 HEAD)"
+}
+
+prepare() {
+  cd "$_pkgname"
+  cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+  cd "$_pkgname"
+  cargo build --frozen --release --bins
+  OPENVR_INCLUDE=/usr/include/openvr VULKAN_INCLUDE=/usr/include bash steamvr-driver/build.sh
+}
+
+package() {
+  cd "$_pkgname"
+  install -Dm755 -t "$pkgdir/usr/bin" target/release/{pico-connect-linux,pico-connect-gui}
+  install -Dm755 -t "$pkgdir/usr/share/$_pkgname" \
+    steamvr-driver/build/{driver_pico_linux.so,libpico_vulkan_layer.so}
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE NOTICE
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname/LICENSES" LICENSES/*
+  install -Dm644 -t "$pkgdir/usr/share/applications" "$srcdir/pico-connect-gui.desktop"
+  install -Dm644 -t "$pkgdir/usr/lib/udev/rules.d" "$srcdir/70-pico-connect-linux.rules"
+  install -Dm644 -t "$pkgdir/usr/lib/modules-load.d" "$srcdir/pico-connect-linux.conf"
+}

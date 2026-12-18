@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=PICO Connect Linux
+Comment=Stream your desktop and SteamVR to a PICO headset
+Exec=pico-connect-gui
+Icon=video-display
+Terminal=false
+Categories=Game;
