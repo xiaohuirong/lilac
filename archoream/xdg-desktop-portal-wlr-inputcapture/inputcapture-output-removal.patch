@@ -1,0 +1,49 @@
+diff --git a/src/input_capture/input_capture.c b/src/input_capture/input_capture.c
+index 8fbbda3..df3c958 100644
+--- a/src/input_capture/input_capture.c
++++ b/src/input_capture/input_capture.c
+@@ -1552,6 +1552,18 @@ static void wayland_registry_global(void *data, struct wl_registry *registry,
+   }
+ }
+ 
++static void notify_zones_changed(struct xdpw_input_capture_data *data) {
++  struct xdpw_session *session;
++  wl_list_for_each(session, &data->xdpw_state->xdpw_sessions, link) {
++    struct xdpw_input_capture_session_data *capture = &session->input_capture_data;
++    // InputCapture sessions have capabilities even while the client is rearming.
++    if (capture->capabilities != 0) {
++      capture->zone_set_id++;
++      dbus_signal_ZonesChanged(data->bus, session->session_handle);
++    }
++  }
++}
++
+ static void wayland_registry_global_remove(void *data, struct wl_registry *registry, uint32_t name) {
+   struct xdpw_input_capture_data *d = (struct xdpw_input_capture_data *)data;
+   if (name == pico_bridge_global) {
+@@ -1572,6 +1584,7 @@ static void wayland_registry_global_remove(void *data, struct wl_registry *regis
+       wl_output_destroy(iter->wl_output);
+       free(iter);
+       logprint(DEBUG, "Wayland: output %u removed", name);
++      notify_zones_changed(d);
+       return;
+     }
+   }
+@@ -1833,16 +1846,7 @@ static void output_handle_done(void *data, struct wl_output *wl_output) {
+   output->ready = true;
+   logprint(DEBUG, "Wayland: output %u is ready (%dx%d @ %d,%d)", output->name, output->width, output->height, output->x, output->y);
+ 
+-  struct xdpw_session *iter = NULL;
+-  wl_list_for_each(iter, &(interface_data.xdpw_state->xdpw_sessions), link) {
+-    struct xdpw_input_capture_session_data *ic_data = &(iter->input_capture_data);
+-
+-    if (ic_data->enabled) {
+-      if (ic_data->zone_set_id == 0) ic_data->zone_set_id = 1;
+-      else ic_data->zone_set_id++;
+-      dbus_signal_ZonesChanged(interface_data.bus, iter->session_handle);
+-    }
+-  }
++  notify_zones_changed(output->data);
+ }
+ 
+ static void output_handle_scale(void *data, struct wl_output *wl_output, int32_t factor) {
