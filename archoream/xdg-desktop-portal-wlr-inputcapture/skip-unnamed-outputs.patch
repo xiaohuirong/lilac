@@ -1,0 +1,20 @@
+diff --git a/src/screencast/wlr_screencast.c b/src/screencast/wlr_screencast.c
+index 0c8aad7..5cf63b6 100644
+--- a/src/screencast/wlr_screencast.c
++++ b/src/screencast/wlr_screencast.c
+@@ -151,9 +151,14 @@ static const struct zxdg_output_v1_listener xdg_output_listener = {
+ };
+ 
+ struct xdpw_wlr_output *xdpw_wlr_output_find_by_name(struct wl_list *output_list, const char *name) {
++	if (!name) {
++		return NULL;
++	}
++
+ 	struct xdpw_wlr_output *output, *tmp;
+ 	wl_list_for_each_safe(output, tmp, output_list, link) {
+-		if (strcmp(output->name, name) == 0) {
++		// A newly announced output may not have received its name yet.
++		if (output->name && strcmp(output->name, name) == 0) {
+ 			return output;
+ 		}
+ 	}
