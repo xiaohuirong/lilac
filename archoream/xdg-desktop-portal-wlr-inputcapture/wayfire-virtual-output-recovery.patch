@@ -1,0 +1,344 @@
+diff --git a/src/core/main.c b/src/core/main.c
+index 7949b15..e1d2cbf 100644
+--- a/src/core/main.c
++++ b/src/core/main.c
+@@ -10,6 +10,7 @@
+
+ #include "xdpw.h"
+ #include "logger.h"
++#include "wayfire_virtual.h"
+
+ enum event_loop_fd {
+ 	EVENT_LOOP_DBUS,
+@@ -181,6 +182,10 @@ int main(int argc, char *argv[]) {
+ 		goto error;
+ 	}
+
++	if (xdpw_wayfire_virtual_available()) {
++		state.screencast_source_types |= VIRTUAL;
++	}
++
+ 	wl_list_init(&state.timers);
+
+ 	struct pollfd pollfds[] = {
+diff --git a/src/screencast/screencast.c b/src/screencast/screencast.c
+index c86d73a..b820028 100644
+--- a/src/screencast/screencast.c
++++ b/src/screencast/screencast.c
+@@ -822,10 +822,6 @@ int xdpw_screencast_init(struct xdpw_state *state) {
+ 		goto fail_screencopy;
+ 	}
+
+-	if (xdpw_wayfire_virtual_available()) {
+-		state->screencast_source_types |= VIRTUAL;
+-	}
+-
+ 	return sd_bus_add_object_vtable(state->bus, &slot, object_path, interface_name,
+ 		screencast_vtable, state);
+
+diff --git a/src/screencast/wayfire_virtual.c b/src/screencast/wayfire_virtual.c
+index 53bb1e2..c20eadc 100644
+--- a/src/screencast/wayfire_virtual.c
++++ b/src/screencast/wayfire_virtual.c
+@@ -1,21 +1,37 @@
++#define _POSIX_C_SOURCE 200809L
+ #define _DEFAULT_SOURCE
+ #include "wayfire_virtual.h"
+
++#include <dirent.h>
+ #include <endian.h>
+ #include <errno.h>
++#include <fcntl.h>
++#include <inttypes.h>
+ #include <json-c/json.h>
++#include <limits.h>
+ #include <poll.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <strings.h>
++#include <sys/file.h>
+ #include <sys/socket.h>
++#include <sys/stat.h>
+ #include <sys/un.h>
+ #include <time.h>
+ #include <unistd.h>
+
+ #include "logger.h"
+
++#define OUTPUT_NAME_SIZE 256
++
++// The lease stays open until this backend exits, including while it runs a chooser.
++static int registry_lease = -1;
++static int registry_dir = -1;
++static bool recovered;
++static struct sockaddr_un addr = { .sun_family = AF_UNIX };
++static struct stat socket_identity;
++
+ static bool socket_address(struct sockaddr_un *addr) {
+ 	const char *desktop = getenv("XDG_CURRENT_DESKTOP");
+ 	while (desktop && *desktop) {
+@@ -46,9 +62,12 @@ static bool socket_address(struct sockaddr_un *addr) {
+ 		runtime, display) < (int)sizeof(addr->sun_path);
+ }
+
+-bool xdpw_wayfire_virtual_available(void) {
+-	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+-	return socket_address(&addr) && access(addr.sun_path, W_OK) == 0;
++static bool same_socket(void) {
++	struct stat st;
++	return stat(addr.sun_path, &st) == 0 && S_ISSOCK(st.st_mode) &&
++		st.st_dev == socket_identity.st_dev && st.st_ino == socket_identity.st_ino &&
++		st.st_mtim.tv_sec == socket_identity.st_mtim.tv_sec &&
++		st.st_mtim.tv_nsec == socket_identity.st_mtim.tv_nsec;
+ }
+
+ static int64_t monotonic_ms(void) {
+@@ -85,19 +104,19 @@ static bool transfer(int fd, void *buffer, size_t size, bool write, int64_t dead
+ 	return true;
+ }
+
+-static json_object *call(const char *method, json_object *data) {
++static json_object *call(const char *method, json_object *data, bool expect_array) {
+ 	json_object *request = json_object_new_object();
+ 	json_object_object_add(request, "method", json_object_new_string(method));
+ 	json_object_object_add(request, "data", data);
+ 	const char *payload = json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN);
+-	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+ 	json_object *reply = NULL;
+ 	int fd = -1;
+-	if (!socket_address(&addr)) {
++	if (!same_socket()) {
+ 		goto done;
+ 	}
+ 	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+-	if (fd < 0 || connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
++	if (fd < 0 || connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
++			!same_socket()) {
+ 		goto done;
+ 	}
+ 	int64_t deadline = monotonic_ms() + 1500;
+@@ -118,9 +137,11 @@ static json_object *call(const char *method, json_object *data) {
+ 	}
+ 	free(body);
+ 	json_object *result;
+-	if (!json_object_object_get_ex(reply, "result", &result) ||
+-			!json_object_is_type(result, json_type_string) ||
+-			strcmp(json_object_get_string(result), "ok") != 0) {
++	bool ok = expect_array ? json_object_is_type(reply, json_type_array) :
++		json_object_object_get_ex(reply, "result", &result) &&
++		json_object_is_type(result, json_type_string) &&
++		strcmp(json_object_get_string(result), "ok") == 0;
++	if (!ok) {
+ 		json_object_put(reply);
+ 		reply = NULL;
+ 	}
+@@ -136,24 +157,184 @@ done:
+ 	return reply;
+ }
+
++static bool destroy_output(int32_t id) {
++	json_object *data = json_object_new_object();
++	json_object_object_add(data, "output-id", json_object_new_int(id));
++	json_object *reply = call("wayfire/destroy-headless-output", data, false);
++	bool destroyed = reply != NULL;
++	json_object_put(reply);
++	return destroyed;
++}
++
++static bool record_output(const char *filename, const char *name) {
++	int fd = openat(registry_dir, ".pending",
++		O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
++	if (fd < 0) {
++		return false;
++	}
++	size_t length = strlen(name);
++	ssize_t written = write(fd, name, length);
++	int closed = close(fd);
++	// Publish the complete identity before returning to the authorization flow.
++	return written == (ssize_t)length && closed == 0 &&
++		renameat(registry_dir, ".pending", registry_dir, filename) == 0;
++}
++
++static bool destroy_record(int32_t id, const char *filename, json_object *outputs) {
++	int fd = openat(registry_dir, filename, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
++	if (fd < 0) {
++		return errno == ENOENT;
++	}
++	char name[OUTPUT_NAME_SIZE];
++	ssize_t size = read(fd, name, sizeof(name));
++	close(fd);
++	if (size <= 0 || size >= (ssize_t)sizeof(name)) {
++		return false;
++	}
++	name[size] = '\0';
++
++	bool present = false;
++	for (size_t i = 0; i < json_object_array_length(outputs); i++) {
++		json_object *output = json_object_array_get_idx(outputs, i);
++		json_object *output_id, *output_name;
++		if (json_object_object_get_ex(output, "id", &output_id) &&
++				json_object_is_type(output_id, json_type_int) &&
++				json_object_get_int64(output_id) == id &&
++				json_object_object_get_ex(output, "name", &output_name) &&
++				json_object_is_type(output_name, json_type_string) &&
++				strcmp(json_object_get_string(output_name), name) == 0) {
++			present = true;
++			break;
++		}
++	}
++	if (present && !destroy_output(id)) {
++		return false;
++	}
++	return unlinkat(registry_dir, filename, 0) == 0;
++}
++
++static bool recover_outputs(void) {
++	int fd = openat(registry_dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++	if (fd < 0) {
++		return false;
++	}
++	DIR *dir = fdopendir(fd);
++	if (!dir) {
++		close(fd);
++		return false;
++	}
++	// Check that output identities can be verified before allowing new outputs.
++	json_object *outputs = call("window-rules/list-outputs", json_object_new_object(), true);
++	if (!outputs) {
++		closedir(dir);
++		return false;
++	}
++	bool ok = true;
++	for (;;) {
++		errno = 0;
++		struct dirent *entry = readdir(dir);
++		if (!entry) {
++			ok = ok && errno == 0;
++			break;
++		}
++		char *suffix;
++		long id = strtol(entry->d_name, &suffix, 10);
++		if (suffix != entry->d_name && strcmp(suffix, ".output") == 0 &&
++				errno != ERANGE && id >= 0 && id <= INT32_MAX &&
++				!destroy_record(id, entry->d_name, outputs)) {
++			logprint(WARN, "wayfire: could not recover virtual output %ld", id);
++			ok = false;
++			break;
++		}
++	}
++	json_object_put(outputs);
++	closedir(dir);
++	return ok;
++}
++
++static bool open_registry(void) {
++	if (registry_lease >= 0) {
++		return true;
++	}
++	const char *runtime = getenv("XDG_RUNTIME_DIR");
++	if (!runtime || !*runtime || !same_socket()) {
++		return false;
++	}
++
++	// Scope the records to one compositor socket generation.
++	char path[PATH_MAX];
++	int length = snprintf(path, sizeof(path), "%s/xdpw-wayfire-%jx-%jx-%jx-%jx",
++		runtime, (uintmax_t)socket_identity.st_dev, (uintmax_t)socket_identity.st_ino,
++		(uintmax_t)socket_identity.st_mtim.tv_sec, (uintmax_t)socket_identity.st_mtim.tv_nsec);
++	if (length < 0 || (size_t)length >= sizeof(path) ||
++			(mkdir(path, 0700) < 0 && errno != EEXIST)) {
++		return false;
++	}
++	int dir = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++	if (dir < 0) {
++		return false;
++	}
++	int lease = openat(dir, "lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
++	if (lease < 0 || flock(lease, LOCK_EX | LOCK_NB) < 0) {
++		if (lease >= 0) {
++			close(lease);
++		}
++		close(dir);
++		return false;
++	}
++	registry_lease = lease;
++	registry_dir = dir;
++	return true;
++}
++
++static bool ensure_recovered(void) {
++	if (!open_registry()) {
++		return false;
++	}
++	if (!recovered) {
++		recovered = recover_outputs();
++	}
++	return recovered;
++}
++
++bool xdpw_wayfire_virtual_available(void) {
++	if (!socket_address(&addr) || stat(addr.sun_path, &socket_identity) < 0 ||
++			!S_ISSOCK(socket_identity.st_mode) || access(addr.sun_path, W_OK) < 0) {
++		return false;
++	}
++	// Retry when creating an output if a previous backend is still exiting.
++	ensure_recovered();
++	return true;
++}
++
+ bool xdpw_wayfire_virtual_create(int32_t *id, char **name) {
++	if (!ensure_recovered()) {
++		return false;
++	}
+ 	json_object *data = json_object_new_object();
+ 	json_object_object_add(data, "width", json_object_new_int(1920));
+ 	json_object_object_add(data, "height", json_object_new_int(1080));
+-	json_object *reply = call("wayfire/create-headless-output", data);
++	json_object *reply = call("wayfire/create-headless-output", data, false);
+ 	json_object *output, *value;
+-	bool created = json_object_object_get_ex(reply, "output", &output) &&
+-		json_object_object_get_ex(output, "id", &value) &&
+-		json_object_is_type(value, json_type_int);
+-	if (created) {
++	bool created = false;
++	if (json_object_object_get_ex(reply, "output", &output) &&
++			json_object_object_get_ex(output, "id", &value) &&
++			json_object_is_type(value, json_type_int)) {
+ 		*id = json_object_get_int(value);
++		char filename[32];
++		snprintf(filename, sizeof(filename), "%" PRId32 ".output", *id);
+ 		if (json_object_object_get_ex(output, "name", &value) &&
+-				json_object_is_type(value, json_type_string)) {
++				json_object_is_type(value, json_type_string) &&
++				json_object_get_string_len(value) > 0 &&
++				json_object_get_string_len(value) < OUTPUT_NAME_SIZE) {
+ 			*name = strdup(json_object_get_string(value));
++			created = *name && record_output(filename, *name);
+ 		}
+-		if (!*name) {
+-			xdpw_wayfire_virtual_destroy(*id);
+-			created = false;
++		if (!created) {
++			logprint(WARN, "wayfire: could not record virtual output %" PRId32, *id);
++			free(*name);
++			*name = NULL;
++			destroy_output(*id);
+ 		}
+ 	}
+ 	json_object_put(reply);
+@@ -161,7 +342,11 @@ bool xdpw_wayfire_virtual_create(int32_t *id, char **name) {
+ }
+
+ void xdpw_wayfire_virtual_destroy(int32_t id) {
+-	json_object *data = json_object_new_object();
+-	json_object_object_add(data, "output-id", json_object_new_int(id));
+-	json_object_put(call("wayfire/destroy-headless-output", data));
++	char filename[32];
++	snprintf(filename, sizeof(filename), "%" PRId32 ".output", id);
++	json_object *outputs = call("window-rules/list-outputs", json_object_new_object(), true);
++	if (!outputs || !destroy_record(id, filename, outputs)) {
++		logprint(WARN, "wayfire: could not remove virtual output %" PRId32, id);
++	}
++	json_object_put(outputs);
+ }

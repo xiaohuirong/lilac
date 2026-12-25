@@ -44,6 +44,7 @@ source=(
   wayfire-virtual-screencast.patch
   skip-unnamed-outputs.patch
   inputcapture-output-removal.patch
+  wayfire-virtual-output-recovery.patch
   pico-input-capture-v1.xml
 )
 sha512sums=(
@@ -56,6 +57,7 @@ sha512sums=(
   '4a061eea8a5d2c82635251f0021bb04bef817a179f92296c4490c15f5b5f5715d1baaf5b587a8cd24d99b03d1fb784bc5f8f08ceff4b05381036370bbbe870ce'
   '62a652d972a25daf7468308505bd11c55da7272ac373a0ed4e39481579f17b9f2f33bc2dd8f7d11db91154e46ee5870e73cf93ed039c1bc4e85ed5593c38079e'
   '9d91afef68f9a101ec21a438af2364a6acae151d146589b94be2b637f58ad851603a2e91a57f172ec0483e575679b741697499421bbe86b1959f8a254135c6fd'
+  'd24a06548c068c8bf18adc285db9dedacc06e889c4dd59aca73868bb5c7dc06ce717aeaeb70fb34124e04bf145c4523eb6c26d6e6cf9955e34b1259d060b0dd7'
   'd29f95f3a54c26ee9000534a4c2f61f3e39b3de5aa0d79e734906c5db775f6d6c875d3f2e7dbf2a63ad9f77fb9db56328348e6feb55082830b7c54bd6038393a'
 )
 
@@ -68,6 +70,7 @@ prepare() {
   patch -Np1 -i "$srcdir/wayfire-virtual-screencast.patch"
   patch -Np1 -i "$srcdir/skip-unnamed-outputs.patch"
   patch -Np1 -i "$srcdir/inputcapture-output-removal.patch"
+  patch -Np1 -i "$srcdir/wayfire-virtual-output-recovery.patch"
   install -m644 "$srcdir/pico-input-capture-v1.xml" protocols/
 }
 
