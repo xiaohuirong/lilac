@@ -11,12 +11,23 @@ depends=()
 provides=("${_pkgname}")
 conflicts=("${_pkgname}" "${_pkgname}-bin")
 makedepends=('cargo' 'git' 'glibc' 'gcc-libs')
-source=("${_pkgname}::git+${url}")
-sha512sums=('SKIP')
+source=(
+	"${_pkgname}::git+${url}"
+	"allow-virtual-keyboards.patch"
+)
+sha512sums=(
+	'SKIP'
+	'99fab1e4317f948efa8d26ef8338463f1cc924e011944ac007ada9198830b07bffbfd64fe8db6fe0a9673bd8d18bac4b7ee65fdc339865c82459442ed7a3f498'
+)
 
 pkgver() {
 	cd "${srcdir}/${_pkgname}"
 	git describe --tags | sed -E 's/([^-]*-g)/r\1/;s/-/./g;s/^v//'
+}
+
+prepare() {
+	cd "${srcdir}/${_pkgname}"
+	patch -Np1 -i "${srcdir}/allow-virtual-keyboards.patch"
 }
 
 build() {
