@@ -2,7 +2,7 @@
 
 _pkgname=pico-connect-linux
 pkgname=pico-connect-linux-git
-pkgver=0.0.2.r167.g412c2fa3
+pkgver=0.0.2.r177.g3669356d
 pkgrel=1
 pkgdesc='Desktop and SteamVR streaming host for PICO headsets'
 arch=(x86_64)
